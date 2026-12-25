@@ -25,6 +25,8 @@ type uploadResult struct {
 	Error      string `json:"error,omitempty"`
 }
 
+const maxFilesPerBatch = 10
+
 func UploadDocument(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 50<<20)
 	form, err := c.MultipartForm()
@@ -42,6 +44,10 @@ func UploadDocument(c *gin.Context) {
 	files := append(form.File["document"], form.File["documents"]...)
 	if len(files) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No files provided"})
+		return
+	}
+	if len(files) > maxFilesPerBatch {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A batch can contain at most 10 files"})
 		return
 	}
 	userPrompt := c.PostForm("prompt")

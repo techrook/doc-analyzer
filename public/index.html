@@ -19,7 +19,7 @@
                 <label class="block text-sm font-medium text-gray-700 mb-1">Documents</label>
                 <input type="file" id="document" name="document" accept=".txt,.pdf,.png,.jpg,.jpeg" multiple required
                     class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"/>
-                <p class="mt-1 text-xs text-gray-500">Each file can be up to 10 MB; each batch can be up to 50 MB.</p>
+                <p class="mt-1 text-xs text-gray-500">Select up to 10 files. Each can be 10 MB; the batch limit is 50 MB.</p>
             </div>
 
             <div>
@@ -60,6 +60,12 @@
             e.preventDefault();
             const files = Array.from(document.getElementById('document').files);
             if (files.length === 0) return;
+            if (files.length > 10) {
+                resultArea.classList.remove('hidden');
+                uploadError.textContent = 'Select no more than 10 files per batch.';
+                uploadError.classList.remove('hidden');
+                return;
+            }
 
             submitBtn.disabled = true;
             submitBtn.innerText = 'Uploading...';

@@ -23,6 +23,10 @@ import (
 	"doc-analyzer/queue"
 )
 
+const maxGroqRetries = 5
+
+var groqHTTPClient = &http.Client{Timeout: 60 * time.Second}
+
 func StartProcessing() {
 	log.Println("Worker started. Listening for jobs...")
 	for {
@@ -188,45 +192,89 @@ func analyzeWithGroq(text string, imageBase64 string, isImage bool, userPrompt s
 	if err != nil {
 		return "", fmt.Errorf("failed to encode Groq request: %w", err)
 	}
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return "", fmt.Errorf("failed to create Groq request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+config.AppConfig.GroqAPIKey)
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequest("POST", url, bytes.NewReader(jsonData))
+		if err != nil {
+			return "", fmt.Errorf("failed to create Groq request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+config.AppConfig.GroqAPIKey)
 
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+		resp, err := groqHTTPClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			return "", fmt.Errorf("failed to read Groq response: %w", readErr)
+		}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read Groq response: %w", err)
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxGroqRetries {
+			delay := groqRetryDelay(resp.Header, body, attempt)
+			log.Printf("Groq rate limit reached; retrying in %s (retry %d/%d)", delay, attempt+1, maxGroqRetries)
+			time.Sleep(delay)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("Groq API error: %s", string(body))
+		}
+
+		var result struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			return "", fmt.Errorf("failed to decode Groq response: %w", err)
+		}
+		if len(result.Choices) == 0 {
+			return "", fmt.Errorf("Groq API returned no choices")
+		}
+		if result.Choices[0].Message.Content == "" {
+			return "", fmt.Errorf("Groq API returned empty content")
+		}
+		return result.Choices[0].Message.Content, nil
 	}
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("Groq API error: %s", string(body))
+}
+
+func groqRetryDelay(headers http.Header, body []byte, retry int) time.Duration {
+	if value := strings.TrimSpace(headers.Get("Retry-After")); value != "" {
+		if delay, err := time.ParseDuration(value); err == nil && delay > 0 {
+			return delay
+		}
+		if delay, err := time.ParseDuration(value + "s"); err == nil && delay > 0 {
+			return delay
+		}
+		if retryAt, err := http.ParseTime(value); err == nil {
+			if delay := time.Until(retryAt); delay > 0 {
+				return delay
+			}
+		}
 	}
 
-	var result struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	if value := strings.TrimSpace(headers.Get("x-ratelimit-reset-tokens")); value != "" {
+		if delay, err := time.ParseDuration(value); err == nil && delay > 0 {
+			return delay
+		}
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return "", fmt.Errorf("failed to decode Groq response: %w", err)
+
+	const retryMessage = "Please try again in "
+	if _, remainder, found := strings.Cut(string(body), retryMessage); found {
+		if fields := strings.Fields(remainder); len(fields) > 0 {
+			if delay, err := time.ParseDuration(strings.TrimRight(fields[0], ".,;")); err == nil && delay > 0 {
+				return delay
+			}
+		}
 	}
-	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("Groq API returned no choices")
+
+	delay := time.Second * time.Duration(1<<retry)
+	if delay > 30*time.Second {
+		return 30 * time.Second
 	}
-	if result.Choices[0].Message.Content == "" {
-		return "", fmt.Errorf("Groq API returned empty content")
-	}
-	return result.Choices[0].Message.Content, nil
+	return delay
 }
 
 func updateStatus(id primitive.ObjectID, status string) {

@@ -45,6 +45,7 @@ Upload text files, PDFs, or images, provide a custom prompt (context), and let t
 ```bash
 git clone https://github.com/your-username/doc-analyzer.git
 cd doc-analyzer
+```
 
 ## 🚀 Getting Started
 - myself

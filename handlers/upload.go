@@ -1,12 +1,17 @@
 package handlers
 
 import (
+	"errors"
+	"fmt"
+	"mime/multipart"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 
 	"doc-analyzer/database"
@@ -14,61 +19,120 @@ import (
 	"doc-analyzer/queue"
 )
 
+type uploadResult struct {
+	DocumentID string `json:"document_id,omitempty"`
+	Filename   string `json:"filename"`
+	Error      string `json:"error,omitempty"`
+}
+
 func UploadDocument(c *gin.Context) {
-	file, err := c.FormFile("document")
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 50<<20)
+	form, err := c.MultipartForm()
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No file provided"})
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Upload batch exceeds the 50 MB limit"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid multipart upload"})
 		return
 	}
+	defer form.RemoveAll()
 
-	// NEW: Capture the optional user prompt
+	files := append(form.File["document"], form.File["documents"]...)
+	if len(files) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No files provided"})
+		return
+	}
 	userPrompt := c.PostForm("prompt")
 
-	// NEW: Validate file extension
-	ext := strings.ToLower(filepath.Ext(file.Filename))
 	allowedExts := map[string]bool{".txt": true, ".pdf": true, ".png": true, ".jpg": true, ".jpeg": true}
-	if !allowedExts[ext] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Unsupported file type. Use .txt, .pdf, .png, or .jpg"})
+	for _, file := range files {
+		ext := strings.ToLower(filepath.Ext(file.Filename))
+		if !allowedExts[ext] {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": fmt.Sprintf("Unsupported file type for %q. Use .txt, .pdf, .png, .jpg, or .jpeg", file.Filename),
+			})
+			return
+		}
+		if file.Size > 10<<20 {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error": fmt.Sprintf("%q exceeds the 10 MB per-file limit", file.Filename),
+			})
+			return
+		}
+	}
+
+	if err := os.MkdirAll("./uploads", 0750); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to prepare upload storage"})
 		return
 	}
 
-	if file.Size > 10*1024*1024 { // Increased to 10MB for images/PDFs
-		c.JSON(http.StatusBadRequest, gin.H{"error": "File too large (max 10MB)"})
-		return
+	results := make([]uploadResult, 0, len(files))
+	failed := false
+	for _, file := range files {
+		result := saveAndQueueUpload(c, file, userPrompt)
+		results = append(results, result)
+		if result.Error != "" {
+			failed = true
+		}
 	}
 
-	tempPath := "./uploads/" + file.Filename
-	if err := c.SaveUploadedFile(file, tempPath); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save file"})
-		return
+	statusCode := http.StatusOK
+	message := "Documents uploaded and queued for analysis"
+	if failed {
+		statusCode = http.StatusMultiStatus
+		message = "Some files could not be uploaded or queued for analysis"
+	}
+
+	response := gin.H{"message": message, "documents": results}
+	if len(results) == 1 && results[0].DocumentID != "" {
+		response["document_id"] = results[0].DocumentID
+	}
+	c.JSON(statusCode, response)
+}
+
+func saveAndQueueUpload(c *gin.Context, file *multipart.FileHeader, userPrompt string) uploadResult {
+	result := uploadResult{Filename: filepath.Base(file.Filename)}
+	docID := primitive.NewObjectID()
+	storedFilename := docID.Hex() + "-" + filepath.Base(file.Filename)
+	storedPath := filepath.Join("uploads", storedFilename)
+
+	if err := c.SaveUploadedFile(file, storedPath); err != nil {
+		result.Error = fmt.Sprintf("Failed to save file: %v", err)
+		return result
 	}
 
 	doc := models.Document{
-		ID:         primitive.NewObjectID(),
-		Filename:   file.Filename,
-		UserPrompt: userPrompt, // NEW
+		ID:         docID,
+		Filename:   storedFilename,
+		UserPrompt: userPrompt,
 		Status:     "pending",
 		CreatedAt:  primitive.DateTime(time.Now().UnixMilli()),
 	}
-
-	_, err = database.DocCollection.InsertOne(c, doc)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save metadata"})
-		return
+	if _, err := database.DocCollection.InsertOne(c, doc); err != nil {
+		os.Remove(storedPath)
+		result.Error = fmt.Sprintf("Failed to save metadata: %v", err)
+		return result
 	}
 
 	if err := queue.EnqueueJob(doc.ID.Hex()); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to queue job"})
-		return
+		_, updateErr := database.DocCollection.UpdateOne(
+			c,
+			bson.M{"_id": doc.ID},
+			bson.M{"$set": bson.M{"status": "failed"}},
+		)
+		result.Error = fmt.Sprintf("Failed to queue job: %v", err)
+		if updateErr != nil {
+			result.Error += fmt.Sprintf("; failed to mark document as failed: %v", updateErr)
+		}
+		return result
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"message":     "Document uploaded and queued for analysis",
-		"document_id": doc.ID.Hex(),
-	})
+	result.DocumentID = doc.ID.Hex()
+	return result
 }
 
-// GetDocumentStatus remains exactly the same as before
 func GetDocumentStatus(c *gin.Context) {
 	docID := c.Param("id")
 	objID, err := primitive.ObjectIDFromHex(docID)

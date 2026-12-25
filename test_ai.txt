@@ -1,0 +1,1 @@
+Artificial Intelligence is transforming software development. In December 2026, companies are heavily investing in AI agents to automate code reviews and DevOps pipelines. Docker and Kubernetes remain the industry standards for container orchestration.

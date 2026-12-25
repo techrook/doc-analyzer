@@ -1,0 +1,27 @@
+version: '3.8'
+
+services:
+  # MongoDB Container
+  mongodb:
+    image: mongo:latest
+    container_name: doc_analyzer_mongo
+    ports:
+      - "27017:27017" # Maps host port 27017 to container port 27017
+    volumes:
+      - mongo_data:/data/db # Persists your data even if the container restarts
+    restart: unless-stopped
+
+  # Redis Container
+  redis:
+    image: redis:alpine # 'alpine' is a lightweight version of Redis
+    container_name: doc_analyzer_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+# Define the volumes to store data persistently
+volumes:
+  mongo_data:
+  redis_data:
